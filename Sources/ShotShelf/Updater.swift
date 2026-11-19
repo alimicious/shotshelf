@@ -29,8 +29,9 @@ enum UpdateError: LocalizedError {
 enum Updater {
     static let feedURL = URL(string: "https://api.github.com/repos/alimicious/shotshelf/releases/latest")!
 
-    /// The public half of the release signing key (Curve25519, raw, base64).
-    static let publicKey = "lwcsKBdMndRpsg4EgGBDmVGq4ywljj6yi2cvFi7x59A="
+    /// The public half of the release signing key (Curve25519, raw, base64). Rotated in 1.6.2: 1.6.2 itself
+    /// is signed with the previous key so older copies can install it (see `release.sh --handover`).
+    static let publicKey = "XvuxGQ/bdmdto137oYNe2XdVP0HzYG1rDfENeS7zP30="
 
     static var currentVersion: String {
         Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0"

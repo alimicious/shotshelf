@@ -1,6 +1,7 @@
 #!/bin/bash
 # Builds a universal ShotShelf.app, zips it, and publishes it as a GitHub release
-# tagged with the version in ./VERSION. Bump VERSION and commit before running.
+# tagged with the version in ./VERSION. Bump VERSION and commit before running. When the update signing
+# key changes, publish that one release with --handover (see KEY_NAME below).
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -22,11 +23,21 @@ if ! security find-certificate -c "ShotShelf Code Signing" >/dev/null 2>&1; then
          "so permissions carry over between versions." >&2
     exit 1
 fi
-KEY_NAME="ShotShelf update signing key"
-if ! security find-generic-password -s "$KEY_NAME" >/dev/null 2>&1; then
-    echo "No \"$KEY_NAME\" in your Keychain, so the update can't be signed." >&2
-    exit 1
-fi
+KEY_NAME="ShotShelf update signing key 2"          # signs every release from 1.6.2 on
+# Changing keys: installed copies only trust the key built into them, so the one release that builds in a
+# new key is signed with the previous key instead. Publish that release with `./release.sh --handover`:
+# the previous release's own app then checks its signature, exactly as an installed copy will.
+PREVIOUS_KEY_NAME="ShotShelf update signing key"   # retired in 1.6.2
+HANDOVER=false
+[[ "${1:-}" == "--handover" ]] && HANDOVER=true
+SIGNING_KEY="$KEY_NAME"
+$HANDOVER && SIGNING_KEY="$PREVIOUS_KEY_NAME"
+for name in "$KEY_NAME" "$SIGNING_KEY"; do
+    if ! security find-generic-password -s "$name" >/dev/null 2>&1; then
+        echo "No \"$name\" in your Keychain, so the update can't be signed." >&2
+        exit 1
+    fi
+done
 
 ./build.sh --universal
 # Read codesign's whole output before matching: piped into `grep -q`, which stops at the first
@@ -39,8 +50,23 @@ rm -f "$ZIP"
 # Leave out macOS file metadata (extended attributes) so the zip carries nothing about this Mac.
 ditto -c -k --norsrc --noextattr --keepParent build/ShotShelf.app "$ZIP"
 # The key goes in through stdin, so it never shows up in a command line or the process list.
-security find-generic-password -s "$KEY_NAME" -w | build/ShotShelf.app/Contents/MacOS/ShotShelf --sign-update "$ZIP" > "$ZIP.sig"
-build/ShotShelf.app/Contents/MacOS/ShotShelf --verify-update "$ZIP" "$ZIP.sig"
+security find-generic-password -s "$SIGNING_KEY" -w | build/ShotShelf.app/Contents/MacOS/ShotShelf --sign-update "$ZIP" > "$ZIP.sig"
+if $HANDOVER; then
+    WORK=$(mktemp -d)
+    trap 'rm -rf "$WORK"' EXIT
+    PREVIOUS_TAG=$(gh release view --json tagName --jq .tagName)
+    gh release download "$PREVIOUS_TAG" --pattern "ShotShelf-*.zip" --dir "$WORK"
+    ditto -x -k "$WORK"/ShotShelf-*.zip "$WORK"
+    printf '%s accepts the update: ' "$PREVIOUS_TAG"
+    "$WORK/ShotShelf.app/Contents/MacOS/ShotShelf" --verify-update "$ZIP" "$ZIP.sig"
+    # And the new build must trust the new key, or the release after this one couldn't install.
+    printf probe > "$WORK/probe"
+    security find-generic-password -s "$KEY_NAME" -w | build/ShotShelf.app/Contents/MacOS/ShotShelf --sign-update "$WORK/probe" > "$WORK/probe.sig"
+    printf '%s trusts the new key: ' "$VERSION"
+    build/ShotShelf.app/Contents/MacOS/ShotShelf --verify-update "$WORK/probe" "$WORK/probe.sig"
+else
+    build/ShotShelf.app/Contents/MacOS/ShotShelf --verify-update "$ZIP" "$ZIP.sig"
+fi
 
 git push
 gh release create "$TAG" "$ZIP" "$ZIP.sig" --target "$(git rev-parse HEAD)" --title "ShotShelf $VERSION" --notes-file - <<NOTES

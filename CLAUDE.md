@@ -57,8 +57,9 @@ first for what it does. This file covers how to work on it.
   Both are signed with the hardened runtime (`--options runtime`), so no other program can load code
   into ShotShelf to use those permissions; `release.sh` refuses to publish a build without it.
 - `./release.sh` (needs a clean tree) builds universal, signs the zip with the **"ShotShelf update
-  signing key"** (Ed25519, in the Keychain; the public half is in `Updater.swift`), uploads zip + `.sig`
-  and creates the GitHub release. Afterwards: prepend a "New in x.y.z" paragraph to the notes with
+  signing key 2"** (Ed25519, in the Keychain; the public half is in `Updater.swift`), uploads zip + `.sig`
+  and creates the GitHub release (`--handover` when the key changes; see the
+  comments in `release.sh`). Afterwards: prepend a "New in x.y.z" paragraph to the notes with
   `gh release edit`, download the release back, verify the signature, `codesign --verify`, and run
   `--test-update https://api.github.com/repos/alimicious/shotshelf/releases/latest <dir>` from the
   previous published version to confirm in-app updates still work.
