@@ -56,8 +56,8 @@ enum SettingsTab: String, CaseIterable, Identifiable {
 struct Toast: Equatable {
     let text: String
     let symbol: String
-    /// Shows an Undo button, for putting back what was just moved to the Trash.
-    var undo = false
+    /// The move to the Trash its Undo button puts back. No button when nil.
+    var undo: UUID?
     let id = UUID()
 }
 
@@ -66,6 +66,12 @@ private struct Trashed {
     let original: URL
     let inTrash: URL
     let wasPinned: Bool
+}
+
+/// One Trash, Tidy or auto-tidy, which Undo puts back as a whole.
+private struct TrashEntry {
+    let id = UUID()
+    var items: [Trashed]
 }
 
 @MainActor
@@ -164,6 +170,9 @@ final class ShelfStore: ObservableObject {
         didSet { UserDefaults.standard.set(captureTimer, forKey: Prefs.captureTimer) }
     }
 
+    /// Where copies go. Self-tests swap in a clipboard of their own, so yours is left alone.
+    static var clipboard = NSPasteboard.general
+
     let folder = ShotScanner.folder
     let iconAnimator = IconAnimator()
     /// True for the static store `--render` draws; it never touches files or the menu bar.
@@ -179,14 +188,25 @@ final class ShelfStore: ObservableObject {
     private var watcher: FolderWatcher?
     private var captureOverlay: CaptureOverlay?
     private var hotKeys: [ShortcutSlot: HotKey] = [:]
-    private var markupWindow: NSWindow?
-    private var recordingWindow: NSWindow?
+    /// The open markup and recording editors.
+    private(set) var editors: [EditorWindow] = []
     private var popupTask: Task<Void, Never>?
     /// How each shot looks, by path, for finding near-identical ones.
     private var fingerprints: [String: ShotTools.Fingerprint]
     private var floaters: [FloatingShot] = []
-    /// What the last Trash or Tidy moved, until it's undone or something else is trashed.
-    private var lastTrashed: [Trashed] = []
+    /// What each Trash, Tidy and auto-tidy moved, oldest first, until it's undone.
+    private var trashHistory: [TrashEntry] = []
+    /// What auto-tidy moved while the shelf was closed, to tell you about when it next opens.
+    private var untoldTidy: UUID?
+    /// Paths of old shots you put back from the Trash, which auto-tidy then leaves alone.
+    private var spared = ShelfStore.loadPaths(Prefs.spared)
+    /// Paths of copies ShotShelf made (marked up, combined, GIFs), which aren't news to you.
+    private var ownCopies = ShelfStore.loadPaths(Prefs.ownCopies)
+    /// Which file sits at each path, to recognise a shot that's been renamed.
+    private var fileIDs = UserDefaults.standard.dictionary(forKey: Prefs.fileIDs) as? [String: String] ?? [:]
+    /// Counts folder scans, so one that finishes late never overwrites a newer one.
+    private var scansStarted = 0
+    private var lastScanUsed = 0
     /// Where the last ⌘- or ⇧-click landed, so the next ⇧-click selects the range from it.
     private var selectionAnchor: URL?
     private var linkCache: [String: [ShotLink]] = [:]
@@ -305,11 +325,19 @@ final class ShelfStore: ObservableObject {
 
     func refresh() async {
         let folder = folder
-        let scanned = await Task.detached { ShotScanner.scan(folder) }.value
+        scansStarted += 1
+        let scan = scansStarted
+        let (scanned, ids) = await Task.detached { () -> ([Shot]?, [String: String]) in
+            let shots = ShotScanner.scan(folder)
+            let ids = (shots ?? []).compactMap { shot in ShotScanner.fileID(shot.url).map { (shot.url.path, $0) } }
+            return (shots, Dictionary(ids, uniquingKeysWith: { first, _ in first }))
+        }.value
+        guard scan > lastScanUsed else { return }
+        lastScanUsed = scan
         folderReadable = scanned != nil
+        if scanned != nil { followRenames(ids) }
         shots = Self.arranged(scanned ?? [])
-        let lastSeen = Date(timeIntervalSince1970: UserDefaults.standard.double(forKey: Prefs.lastSeen))
-        newCount = shots.filter { $0.date > lastSeen }.count
+        updateNewCount()
         let live = Set(shots.map(\.url))
         minis = minis.filter { live.contains($0.key) }
         selection = selection.filter(live.contains)
@@ -317,6 +345,83 @@ final class ShelfStore: ObservableObject {
         indexText()
         updateDuplicates()
         await loadThumbnails()
+    }
+
+    /// Counts the shots you haven't seen for the menu bar badge. With the shelf open you're looking at
+    /// them, so they count as seen. Copies ShotShelf made itself never count.
+    private func updateNewCount() {
+        let defaults = UserDefaults.standard
+        let lastSeen = defaults.double(forKey: Prefs.lastSeen)
+        guard !panelVisible else {
+            // Never past now, or a file dated in the future would hide every real one until then.
+            let newest = min(shots.map(\.date.timeIntervalSince1970).max() ?? 0, Date().timeIntervalSince1970)
+            if newest > lastSeen { defaults.set(newest, forKey: Prefs.lastSeen) }
+            newCount = 0
+            return
+        }
+        newCount = shots.filter { $0.date.timeIntervalSince1970 > lastSeen && !ownCopies.contains($0.url.path) }.count
+    }
+
+    /// New since the shelf was last open, for the dot on its tile.
+    func isFresh(_ shot: Shot) -> Bool { shot.date > freshSince && !ownCopies.contains(shot.url.path) }
+
+    /// Notes a copy ShotShelf is about to save, so it's neither announced nor counted as a new shot.
+    private func expectOwnCopy(_ url: URL) {
+        handled.insert(url.path)
+        ownCopies.insert(url.path)
+        Self.savePaths(ownCopies, Prefs.ownCopies)
+    }
+
+    /// A shot renamed in Finder is the same file under a new path, so its pin, text and spot go with
+    /// it. That also works for one renamed while ShotShelf wasn't running.
+    private func followRenames(_ ids: [String: String]) {
+        let appeared = Dictionary(ids.filter { fileIDs[$0.key] != $0.value }.map { ($0.value, $0.key) },
+                                  uniquingKeysWith: { first, _ in first })
+        for (old, id) in fileIDs where ids[old] == nil {
+            guard let new = appeared[id] else { continue }
+            carryOver(from: URL(fileURLWithPath: old), to: URL(fileURLWithPath: new))
+        }
+        guard ids != fileIDs else { return }
+        fileIDs = ids
+        UserDefaults.standard.set(ids, forKey: Prefs.fileIDs)
+    }
+
+    /// Moves everything remembered about a shot to its new path.
+    private func carryOver(from old: URL, to new: URL) {
+        handled.insert(new.path)  // the same shot, not a new one to announce or name
+        if pinned.remove(old.path) != nil {
+            pinned.insert(new.path)
+            savePinned()
+        }
+        if spared.remove(old.path) != nil {
+            spared.insert(new.path)
+            Self.savePaths(spared, Prefs.spared)
+        }
+        if ownCopies.remove(old.path) != nil {
+            ownCopies.insert(new.path)
+            Self.savePaths(ownCopies, Prefs.ownCopies)
+        }
+        if let id = fileIDs.removeValue(forKey: old.path) { fileIDs[new.path] = id }
+        if let text = texts.removeValue(forKey: old.path) { texts[new.path] = text }
+        if let found = codes.removeValue(forKey: old.path) { codes[new.path] = found }
+        if let print = fingerprints.removeValue(forKey: old.path) { fingerprints[new.path] = print }
+        saveTexts()
+        if let image = thumbnails.removeValue(forKey: old) { thumbnails[new] = image }
+        if let image = minis.removeValue(forKey: old) { minis[new] = image }
+        if let length = durations.removeValue(forKey: old) { durations[new] = length }
+        var order = UserDefaults.standard.stringArray(forKey: Prefs.order) ?? []
+        if let i = order.firstIndex(of: old.path) {
+            order[i] = new.path
+            UserDefaults.standard.set(order, forKey: Prefs.order)
+        }
+        if hovered == old { hovered = new }
+        if searchSelection == old { searchSelection = new }
+        if selection.remove(old) != nil { selection.insert(new) }
+        if let popup, popup.url == old { self.popup = Shot(url: new, date: popup.date) }
+        for floater in floaters where floater.shot.url == old { floater.shot = Shot(url: new, date: floater.shot.date) }
+        for editor in editors {
+            if let markup = editor.markup, markup.shot.url == old { markup.shot = Shot(url: new, date: markup.shot.date) }
+        }
     }
 
     private func folderChanged() {
@@ -375,6 +480,7 @@ final class ShelfStore: ObservableObject {
         confirmingTidy = false
         dragging = nil
         dismissPopup()
+        if let untoldTidy { tellAutoTidy(untoldTidy) }
     }
 
     // MARK: - New arrivals
@@ -486,27 +592,30 @@ final class ShelfStore: ObservableObject {
 
     // MARK: - Actions
 
-    func copy(_ shot: Shot) {
-        if shot.isVideo {
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.writeObjects([shot.url as NSURL])
-            showToast("Copied recording", symbol: "checkmark.circle.fill")
-            return
-        }
+    /// Copies the image, or the file itself for a recording. `saved` stands in for a file that's gone,
+    /// like that of a floating shot since moved to the Trash. False if there was nothing to copy.
+    @discardableResult
+    func copy(_ shot: Shot, saved: Data? = nil) -> Bool {
+        let there = FileManager.default.fileExists(atPath: shot.url.path)
         let item = NSPasteboardItem()
+        var ready = there && shot.isVideo
         // The image itself so it pastes anywhere, plus the file for apps that prefer attachments.
-        if let data = try? Data(contentsOf: shot.url) {
-            let isPNG = UTType(filenameExtension: shot.url.pathExtension)?.conforms(to: .png) == true
-            if isPNG {
-                item.setData(data, forType: .png)
+        if !shot.isVideo, let data = (try? Data(contentsOf: shot.url)) ?? saved {
+            if UTType(filenameExtension: shot.url.pathExtension)?.conforms(to: .png) == true {
+                ready = item.setData(data, forType: .png)
             } else if let tiff = NSImage(data: data)?.tiffRepresentation {
-                item.setData(tiff, forType: .tiff)
+                ready = item.setData(tiff, forType: .tiff)
             }
         }
-        item.setString(shot.url.absoluteString, forType: .fileURL)
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.writeObjects([item])
-        showToast("Copied image", symbol: "checkmark.circle.fill")
+        guard ready else {
+            showToast(shot.isVideo ? "Couldn't copy that recording" : "Couldn't copy that shot", symbol: "exclamationmark.triangle")
+            return false
+        }
+        if there { item.setString(shot.url.absoluteString, forType: .fileURL) }
+        Self.clipboard.clearContents()
+        Self.clipboard.writeObjects([item])
+        showToast(shot.isVideo ? "Copied recording" : "Copied image", symbol: "checkmark.circle.fill")
+        return true
     }
 
     /// Several shots go on the clipboard as files: attachments in chat and mail, copies in Finder.
@@ -515,9 +624,15 @@ final class ShelfStore: ObservableObject {
             if let shot = shots.first { copy(shot) }
             return
         }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.writeObjects(shots.map { $0.url as NSURL })
-        showToast("Copied \(shots.count) images", symbol: "checkmark.circle.fill")
+        let there = shots.filter { FileManager.default.fileExists(atPath: $0.url.path) }
+        guard !there.isEmpty else {
+            showToast("Couldn't copy those shots", symbol: "exclamationmark.triangle")
+            return
+        }
+        Self.clipboard.clearContents()
+        Self.clipboard.writeObjects(there.map { $0.url as NSURL })
+        showToast(there.count == shots.count ? "Copied \(shots.count) images" : "Copied \(there.count) of \(shots.count) images",
+                  symbol: "checkmark.circle.fill")
     }
 
     /// The macOS share menu (AirDrop, Messages, Mail and so on) for `shots`, at the pointer.
@@ -564,8 +679,8 @@ final class ShelfStore: ObservableObject {
                 showToast("No subject to lift out", symbol: "exclamationmark.triangle")
                 return
             }
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setData(data, forType: .png)
+            Self.clipboard.clearContents()
+            Self.clipboard.setData(data, forType: .png)
             showToast("Copied the subject", symbol: "person.and.background.dotted")
         }
     }
@@ -581,8 +696,8 @@ final class ShelfStore: ObservableObject {
                 showToast("Couldn't frame that shot", symbol: "exclamationmark.triangle")
                 return
             }
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setData(data, forType: .png)
+            Self.clipboard.clearContents()
+            Self.clipboard.setData(data, forType: .png)
             showToast("Copied on a \(backdrop.name) background", symbol: "photo.artframe")
         }
     }
@@ -600,7 +715,7 @@ final class ShelfStore: ObservableObject {
                 return
             }
             let dest = ShotScanner.uniqueURL(in: folder, name: "Combined \(urls.count) shots \(Self.timestamp())", ext: "png")
-            handled.insert(dest.path)
+            expectOwnCopy(dest)
             do {
                 try data.write(to: dest)
                 ShotScanner.tagAsScreenshot(dest)
@@ -618,8 +733,8 @@ final class ShelfStore: ObservableObject {
             closePanel?()
             NSWorkspace.shared.open(url)
         } else {
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(link.value, forType: .string)
+            Self.clipboard.clearContents()
+            Self.clipboard.setString(link.value, forType: .string)
             showToast(link.kind == .email ? "Copied email address" : "Copied the code's text", symbol: link.symbol)
         }
     }
@@ -642,8 +757,8 @@ final class ShelfStore: ObservableObject {
                 showToast(shot.isVideo ? "Recordings have no text to copy" : "No text found", symbol: "text.badge.xmark")
                 return
             }
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(text, forType: .string)
+            Self.clipboard.clearContents()
+            Self.clipboard.setString(text, forType: .string)
             let lines = text.split(separator: "\n").count
             showToast("Copied \(lines) line\(lines == 1 ? "" : "s") of text", symbol: "text.viewfinder")
         }
@@ -686,33 +801,54 @@ final class ShelfStore: ObservableObject {
     /// Moves shots to the Trash, with Undo in the toast (and ⌘Z) to put them back.
     func trash(_ shots: [Shot]) {
         let moved = moveToTrash(shots)
-        guard !moved.isEmpty else { return }
-        lastTrashed = moved
+        guard !moved.isEmpty else {
+            if !shots.isEmpty { showToast("Couldn't move \(shots.count == 1 ? "it" : "them") to the Trash", symbol: "exclamationmark.triangle") }
+            return
+        }
+        let entry = remember(moved)
         selection.subtract(moved.map(\.original))
-        showToast(moved.count == 1 ? "Moved to the Trash" : "Moved \(moved.count) to the Trash", symbol: "trash", undo: true)
+        showToast(moved.count == 1 ? "Moved to the Trash" : "Moved \(moved.count) to the Trash", symbol: "trash", undo: entry)
     }
 
-    var canUndoTrash: Bool { !lastTrashed.isEmpty }
+    /// Keeps what was just trashed for Undo, dropping the oldest once there are plenty.
+    private func remember(_ moved: [Trashed]) -> UUID {
+        let entry = TrashEntry(items: moved)
+        trashHistory.append(entry)
+        if trashHistory.count > 50 { trashHistory.removeFirst() }
+        return entry.id
+    }
 
-    /// Puts back what the last Trash or Tidy moved, with their pins and their spots on the shelf.
-    func undoTrash() {
-        guard !lastTrashed.isEmpty else { return }
+    var canUndoTrash: Bool { !trashHistory.isEmpty }
+
+    /// Puts back what one Trash or Tidy moved, with pins and spots on the shelf: the one `id` names
+    /// (a toast's Undo button), or the latest (⌘Z, again and again to go further back).
+    func undoTrash(_ id: UUID? = nil) {
+        guard let index = id == nil ? trashHistory.indices.last : trashHistory.firstIndex(where: { $0.id == id }) else { return }
+        let entry = trashHistory.remove(at: index)
         var restored = 0
-        for item in lastTrashed where FileManager.default.fileExists(atPath: item.inTrash.path) {
+        var stuck: [Trashed] = []
+        for item in entry.items where FileManager.default.fileExists(atPath: item.inTrash.path) {
             // If its old name has been taken since, it comes back as "name 2".
             let original = item.original
             let dest = FileManager.default.fileExists(atPath: original.path)
                 ? ShotScanner.uniqueURL(in: original.deletingLastPathComponent(),
                                         name: original.deletingPathExtension().lastPathComponent, ext: original.pathExtension)
                 : original
-            guard (try? FileManager.default.moveItem(at: item.inTrash, to: dest)) != nil else { continue }
+            guard (try? FileManager.default.moveItem(at: item.inTrash, to: dest)) != nil else {
+                stuck.append(item)
+                continue
+            }
             handled.insert(dest.path)  // so it doesn't count as a new screenshot
+            spared.insert(dest.path)   // or auto-tidy would take an old one straight back
             if item.wasPinned { pinned.insert(dest.path) }
             restored += 1
         }
-        lastTrashed = []
+        // Anything macOS wouldn't move is still in the Trash, so Undo can have another go at it.
+        if !stuck.isEmpty { trashHistory.append(TrashEntry(items: stuck)) }
         savePinned()
+        Self.savePaths(spared, Prefs.spared)
         switch restored {
+        case 0 where !stuck.isEmpty: showToast("Couldn't put \(stuck.count == 1 ? "it" : "them") back", symbol: "exclamationmark.triangle")
         case 0: showToast("Nothing left to put back", symbol: "exclamationmark.triangle")
         case 1: showToast("Put back from the Trash", symbol: "arrow.uturn.backward")
         default: showToast("Put back \(restored) from the Trash", symbol: "arrow.uturn.backward")
@@ -728,33 +864,24 @@ final class ShelfStore: ObservableObject {
                 showToast("No text to name it from", symbol: "text.badge.xmark")
                 return
             }
-            rename(shot, to: name)
+            guard rename(shot, to: name) else {
+                showToast("Couldn't rename it", symbol: "exclamationmark.triangle")
+                return
+            }
             showToast("Renamed to “\(name)”", symbol: "character.cursor.ibeam")
         }
     }
 
     /// Renames the file in place, carrying its pin, text and spot on the shelf over to the new name.
-    private func rename(_ shot: Shot, to name: String) {
+    /// False if macOS wouldn't rename it.
+    @discardableResult
+    func rename(_ shot: Shot, to name: String) -> Bool {
         let dest = ShotScanner.uniqueURL(in: shot.url.deletingLastPathComponent(), name: name, ext: shot.url.pathExtension)
-        guard (try? FileManager.default.moveItem(at: shot.url, to: dest)) != nil else { return }
-        let old = shot.url.path, new = dest.path
-        handled.insert(new)
-        if pinned.remove(old) != nil {
-            pinned.insert(new)
-            savePinned()
-        }
-        texts[new] = texts.removeValue(forKey: old)
-        codes[new] = codes.removeValue(forKey: old)
-        saveTexts()
-        var order = UserDefaults.standard.stringArray(forKey: Prefs.order) ?? []
-        if let i = order.firstIndex(of: old) {
-            order[i] = new
-            UserDefaults.standard.set(order, forKey: Prefs.order)
-        }
-        if hovered == shot.url { hovered = dest }
-        if selection.remove(shot.url) != nil { selection.insert(dest) }
-        if popup?.url == shot.url { popup = Shot(url: dest, date: shot.date) }
+        guard (try? FileManager.default.moveItem(at: shot.url, to: dest)) != nil else { return false }
+        lastScanUsed = scansStarted  // a scan already under way still has the old name
+        carryOver(from: shot.url, to: dest)
         Task { await refresh() }
+        return true
     }
 
     // MARK: - Markup
@@ -767,66 +894,84 @@ final class ShelfStore: ObservableObject {
             editRecording(shot)
             return
         }
+        // Already open: bring it back rather than start over beside it.
+        if let editor = editors.first(where: { $0.markup?.shot.url == shot.url }) {
+            closePanel?()
+            dismissPopup()
+            if redactPrivate { editor.markup?.redactPrivateInfo() }
+            editor.show()
+            return
+        }
         guard let model = MarkupModel(shot: shot) else {
             showToast("Couldn't open that shot", symbol: "exclamationmark.triangle")
             return
         }
         if redactPrivate { model.redactPrivateInfo() }
-        markupWindow?.close()
         closePanel?()
         dismissPopup()
+        var editor: EditorWindow?
+        let save = { [weak self] (data: Data) in
+            // Stay open if it couldn't be saved, or the marks would go with the window.
+            if self?.saveMarkedUp(data, from: model.shot, redactedOnly: model.redactsOnly) == true { editor?.window.close() }
+        }
         let view = MarkupView(
             model: model,
             onCopy: { [weak self] data in
                 self?.copyImageData(data, redactedOnly: model.redactsOnly)
-                self?.markupWindow?.close()
+                editor?.window.close()
             },
-            onSave: { [weak self] data in
-                self?.saveMarkedUp(data, from: shot, redactedOnly: model.redactsOnly)
-                self?.markupWindow?.close()
-            })
+            onSave: save)
 
         // Fit the shot in at most 960×640, plus room for the padding and toolbar.
         let width = min(960, 640 * model.aspect)
         let size = NSSize(width: max(720, width + 32), height: max(420, width / model.aspect + 32 + 56))
-        let hosting = NSHostingController(rootView: view)
-        hosting.sizingOptions = []
-        let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
-                              styleMask: [.titled, .closable, .resizable, .fullSizeContentView],
-                              backing: .buffered, defer: false)
-        window.title = "Markup – \(shot.url.deletingPathExtension().lastPathComponent)"
-        window.titlebarAppearsTransparent = true
-        window.isReleasedWhenClosed = false
-        window.contentViewController = hosting
-        window.setContentSize(size)
-        window.center()
-        NSApp.activate()
-        window.makeKeyAndOrderFront(nil)
-        markupWindow = window
+        editor = openEditor(view, title: "Markup – \(shot.url.deletingPathExtension().lastPathComponent)", size: size, markup: model,
+                            save: {
+                                model.commitText()
+                                model.render().map(save)
+                            },
+                            onClose: { editor = nil })
     }
 
+    /// Opens an editor in a window of its own, a step down from the last one, so several can be open.
+    private func openEditor(_ view: some View, title: String, size: NSSize, markup: MarkupModel? = nil,
+                            save: (() -> Void)? = nil, onClose: @escaping () -> Void) -> EditorWindow {
+        let editor = EditorWindow(view: view, title: title, size: size, cascade: editors.count, markup: markup, save: save) { [weak self] closed in
+            self?.editors.removeAll { $0 === closed }
+            onClose()
+        }
+        editors.append(editor)
+        editor.show()
+        return editor
+    }
+
+    /// Markup nobody has saved or copied yet, which quitting would lose.
+    var unsavedEditors: [EditorWindow] { editors.filter(\.hasUnsavedMarks) }
+
     private func copyImageData(_ data: Data, redactedOnly: Bool) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setData(data, forType: .png)
+        Self.clipboard.clearContents()
+        Self.clipboard.setData(data, forType: .png)
         showToast(redactedOnly ? "Copied redacted image" : "Copied marked-up image",
                   symbol: redactedOnly ? "eye.slash" : "pencil.tip.crop.circle")
     }
 
     /// Saves next to the original as "… (marked up).png", or "… (redacted).png" when all it has is
-    /// redactions, tagged as a screenshot so it lands on the shelf.
-    private func saveMarkedUp(_ data: Data, from shot: Shot, redactedOnly: Bool) {
+    /// redactions, tagged as a screenshot so it lands on the shelf. False if it couldn't be saved.
+    private func saveMarkedUp(_ data: Data, from shot: Shot, redactedOnly: Bool) -> Bool {
         let name = shot.url.deletingPathExtension().lastPathComponent + (redactedOnly ? " (redacted)" : " (marked up)")
         let dest = ShotScanner.uniqueURL(in: shot.url.deletingLastPathComponent(), name: name, ext: "png")
-        handled.insert(dest.path)
         do {
             try data.write(to: dest)
+            expectOwnCopy(dest)
             ShotScanner.tagAsScreenshot(dest)
             showToast(redactedOnly ? "Saved a redacted copy" : "Saved a marked-up copy",
                       symbol: redactedOnly ? "eye.slash" : "pencil.tip.crop.circle")
         } catch {
             showToast("Couldn't save the copy", symbol: "exclamationmark.triangle")
+            return false
         }
         Task { await refresh() }
+        return true
     }
 
     // MARK: - Recordings
@@ -834,34 +979,26 @@ final class ShelfStore: ObservableObject {
     /// Opens the recording editor: trim it, then save a GIF or a trimmed copy.
     func editRecording(_ shot: Shot) {
         let model = RecordingModel(shot: shot)
-        recordingWindow?.close()
         closePanel?()
         dismissPopup()
+        var editor: EditorWindow?
+        let close = { editor?.window.close() ?? () }
         let view = RecordingView(model: model,
-                                 onSaveGIF: { [weak self] in self?.saveGIF(model) },
-                                 onSaveVideo: { [weak self] in self?.saveTrimmed(model) })
-        let hosting = NSHostingController(rootView: view)
-        hosting.sizingOptions = []
-        let size = NSSize(width: 820, height: 560)
-        let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
-                              styleMask: [.titled, .closable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
-        window.title = "Recording – \(shot.url.deletingPathExtension().lastPathComponent)"
-        window.titlebarAppearsTransparent = true
-        window.isReleasedWhenClosed = false
-        window.contentViewController = hosting
-        window.setContentSize(size)
-        window.center()
-        NSApp.activate()
-        window.makeKeyAndOrderFront(nil)
-        recordingWindow = window
+                                 onSaveGIF: { [weak self] in self?.saveGIF(model, then: close) },
+                                 onSaveVideo: { [weak self] in self?.saveTrimmed(model, then: close) })
+        editor = openEditor(view, title: "Recording – \(shot.url.deletingPathExtension().lastPathComponent)",
+                            size: NSSize(width: 820, height: 560), onClose: {
+                                model.player.pause()
+                                editor = nil
+                            })
     }
 
     /// Saves the (trimmed) recording as a GIF beside it, tagged so it lands on the shelf.
-    private func saveGIF(_ model: RecordingModel) {
+    private func saveGIF(_ model: RecordingModel, then close: @escaping () -> Void) {
         let shot = model.shot, range = model.range, width = model.gifWidth
         let dest = ShotScanner.uniqueURL(in: shot.url.deletingLastPathComponent(),
                                          name: shot.url.deletingPathExtension().lastPathComponent, ext: "gif")
-        handled.insert(dest.path)
+        expectOwnCopy(dest)
         model.busy = "Making the GIF…"
         Task {
             do {
@@ -869,7 +1006,7 @@ final class ShelfStore: ObservableObject {
                     Task { @MainActor in model.busy = "Making the GIF… \(Int(done * 100))%" }
                 }
                 ShotScanner.tagAsScreenshot(dest)
-                recordingWindow?.close()
+                close()
                 showToast("Saved a GIF", symbol: "photo.stack")
                 await refresh()
             } catch {
@@ -880,17 +1017,17 @@ final class ShelfStore: ObservableObject {
     }
 
     /// Saves the trimmed part as "… (trimmed).mov" beside the recording.
-    private func saveTrimmed(_ model: RecordingModel) {
+    private func saveTrimmed(_ model: RecordingModel, then close: @escaping () -> Void) {
         let shot = model.shot, range = model.range
         let dest = ShotScanner.uniqueURL(in: shot.url.deletingLastPathComponent(),
                                          name: shot.url.deletingPathExtension().lastPathComponent + " (trimmed)", ext: "mov")
-        handled.insert(dest.path)
+        expectOwnCopy(dest)
         model.busy = "Saving the trimmed video…"
         Task {
             do {
                 try await Recording.trimmed(from: shot.url, range: range, to: dest)
                 ShotScanner.tagAsScreenshot(dest)
-                recordingWindow?.close()
+                close()
                 showToast("Saved the trimmed video", symbol: "timeline.selection")
                 await refresh()
             } catch {
@@ -996,16 +1133,32 @@ final class ShelfStore: ObservableObject {
         confirmingTidy = false
     }
 
-    private func autoTidy() {
+    /// Trashes shots past the age you set. It runs in the background, so what it took is on show, with
+    /// Undo, now or when the shelf next opens.
+    func autoTidy() {
         let days = UserDefaults.standard.integer(forKey: Prefs.autoTidyDays)
         guard days > 0 else { return }
         let cutoff = Date().addingTimeInterval(-Double(days) * 86400)
-        moveToTrash(shots.filter { $0.date < cutoff && !isPinned($0) })
+        let moved = moveToTrash(shots.filter { $0.date < cutoff && !isPinned($0) && !spared.contains($0.url.path) })
+        guard !moved.isEmpty else { return }
+        // Add to what it took earlier if you haven't been told about that yet, so one Undo covers it all.
+        if let i = trashHistory.firstIndex(where: { $0.id == untoldTidy }) {
+            trashHistory[i].items += moved
+        } else {
+            untoldTidy = remember(moved)
+        }
+        if panelVisible, let untoldTidy { tellAutoTidy(untoldTidy) }
+    }
+
+    private func tellAutoTidy(_ id: UUID) {
+        untoldTidy = nil
+        // Nothing to say if it's been undone already.
+        guard let entry = trashHistory.first(where: { $0.id == id }) else { return }
+        showToast("Auto-tidy trashed \(entry.items.count) shot\(entry.items.count == 1 ? "" : "s")", symbol: "sparkles", undo: id)
     }
 
     /// Moves files to the Trash (never deletes them outright), so anything tidied can be put back,
     /// and returns where each one went.
-    @discardableResult
     private func moveToTrash(_ victims: [Shot]) -> [Trashed] {
         guard !victims.isEmpty else { return [] }
         var moved: [Trashed] = []
@@ -1087,7 +1240,7 @@ final class ShelfStore: ObservableObject {
             return
         }
         guard let floater = FloatingShot(shot: shot, cascade: floaters.count,
-                                         onCopy: { [weak self] in self?.copy(shot) },
+                                         onCopy: { [weak self] shot, saved in self?.copy(shot, saved: saved) ?? false },
                                          onClose: { [weak self] closed in self?.floaters.removeAll { $0 === closed } })
         else {
             showToast("Couldn't open that shot", symbol: "exclamationmark.triangle")
@@ -1420,8 +1573,9 @@ final class ShelfStore: ObservableObject {
             return
         }
         closePanel?()
-        let dest = newScreenshotURL()
         Task {
+            await countDownIfOn()
+            let dest = newScreenshotURL()
             // Pressing Esc leaves no file, which isn't worth a message.
             guard await Self.screencapture(["-i", "-w", dest.path], saving: dest) else { return }
             ShotScanner.tagAsScreenshot(dest)
@@ -1472,14 +1626,7 @@ final class ShelfStore: ObservableObject {
         let dest = newScreenshotURL()
         let area = "\(Int(rect.minX)),\(Int(rect.minY)),\(Int(rect.width)),\(Int(rect.height))"
         Task {
-            if captureTimer {
-                for second in [3, 2, 1] {
-                    showToast("Capturing in \(second)…", symbol: "timer")
-                    try? await Task.sleep(for: .seconds(1))
-                }
-                toast = nil
-                try? await Task.sleep(for: .milliseconds(250))
-            }
+            await countDownIfOn()
             // Give the overlay a moment to leave the screen so it isn't in the shot.
             try? await Task.sleep(for: .milliseconds(150))
             guard await Self.screencapture(["-R", area, dest.path], saving: dest) else {
@@ -1491,14 +1638,33 @@ final class ShelfStore: ObservableObject {
         }
     }
 
+    /// With the timer on, counts down from three under the menu bar icon, then clears it away so it
+    /// isn't in the shot.
+    func countDownIfOn() async {
+        guard captureTimer else { return }
+        for second in [3, 2, 1] {
+            showToast("Capturing in \(second)…", symbol: "timer")
+            try? await Task.sleep(for: .seconds(1))
+        }
+        toast = nil
+        try? await Task.sleep(for: .milliseconds(250))
+    }
+
     // MARK: - Updates
 
-    /// At most once a day, and only if automatic checks are on.
+    /// At most once a day, and only if automatic checks are on. One found before a relaunch is looked
+    /// up again straight away, so its Update pill comes back.
     private func checkForUpdatesIfDue() async {
         let defaults = UserDefaults.standard
         let last = Date(timeIntervalSince1970: defaults.double(forKey: Prefs.lastUpdateCheck))
-        guard defaults.bool(forKey: Prefs.autoUpdates), Date().timeIntervalSince(last) > 86400 else { return }
+        guard defaults.bool(forKey: Prefs.autoUpdates), shouldFindUpdateAgain || Date().timeIntervalSince(last) > 86400 else { return }
         await checkForUpdates()
+    }
+
+    /// An update was found before, isn't installed yet, and has been forgotten since (by a relaunch).
+    var shouldFindUpdateAgain: Bool {
+        guard availableUpdate == nil, let found = UserDefaults.standard.string(forKey: Prefs.foundUpdate) else { return false }
+        return Updater.isNewer(found, than: Updater.currentVersion)
     }
 
     func checkForUpdates(userInitiated: Bool = false) async {
@@ -1508,6 +1674,7 @@ final class ShelfStore: ObservableObject {
             availableUpdate = try await Updater.check()
             updateStatus = availableUpdate == nil ? .upToDate : .idle
             UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: Prefs.lastUpdateCheck)
+            UserDefaults.standard.set(availableUpdate?.version, forKey: Prefs.foundUpdate)
         } catch {
             // A failed background check stays quiet; it'll try again tomorrow.
             updateStatus = userInitiated ? .failed("Couldn't reach GitHub. Check your connection and try again.") : .idle
@@ -1517,6 +1684,10 @@ final class ShelfStore: ObservableObject {
     /// Downloads, verifies and installs the update, then relaunches into it.
     func installUpdate() {
         guard let update = availableUpdate, updateStatus != .downloading, updateStatus != .installing else { return }
+        guard unsavedEditors.isEmpty else {
+            updateStatus = .failed("Save or close your markup first, then try again.")
+            return
+        }
         Task {
             updateStatus = .downloading
             do {
@@ -1536,12 +1707,14 @@ final class ShelfStore: ObservableObject {
         launchAtLogin = SMAppService.mainApp.status == .enabled
     }
 
-    func showToast(_ text: String, symbol: String, undo: Bool = false) {
+    func showToast(_ text: String, symbol: String, undo: UUID? = nil) {
         let toast = Toast(text: text, symbol: symbol, undo: undo)
         self.toast = toast
+        NSAccessibility.post(element: NSApp as Any, notification: .announcementRequested,
+                             userInfo: [.announcement: text, .priority: NSAccessibilityPriorityLevel.high.rawValue])
         Task {
             // One with Undo stays long enough to reach for it.
-            try? await Task.sleep(for: .seconds(undo ? 6 : 1.8))
+            try? await Task.sleep(for: .seconds(undo == nil ? 1.8 : 6))
             if self.toast == toast { self.toast = nil }
         }
     }
@@ -1573,6 +1746,15 @@ final class ShelfStore: ObservableObject {
 
     private func savePinned() {
         UserDefaults.standard.set(Array(pinned), forKey: Prefs.pinned)
+    }
+
+    private static func loadPaths(_ key: String) -> Set<String> {
+        // Only shots that are still there; the rest were renamed elsewhere, filed or trashed.
+        Set((UserDefaults.standard.stringArray(forKey: key) ?? []).filter { FileManager.default.fileExists(atPath: $0) })
+    }
+
+    private static func savePaths(_ paths: Set<String>, _ key: String) {
+        UserDefaults.standard.set(paths.sorted(), forKey: key)
     }
 
     private static func loadFolders() -> [URL] {

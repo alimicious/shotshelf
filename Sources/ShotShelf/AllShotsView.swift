@@ -21,6 +21,7 @@ struct AllShotsView: View {
                 if !store.query.isEmpty {
                     Button { store.query = "" } label: { Image(systemName: "xmark.circle.fill") }
                         .buttonStyle(.borderless).foregroundStyle(.secondary)
+                        .named("Clear search")
                 }
             }
             .padding(.horizontal, 12).padding(.vertical, 8)
@@ -158,6 +159,7 @@ private struct MiniCell: View {
             return NSItemProvider(contentsOf: shot.url) ?? NSItemProvider()
         }
         .contextMenu { ShotMenu(shot: shot, store: store, results: results) }
+        .modifier(ShotAccessibility(shot: shot, store: store, results: results))
         .help("\(shot.date.formatted(date: .abbreviated, time: .shortened)) · drag onto a tile to put it on the shelf, double-click to open")
     }
 }

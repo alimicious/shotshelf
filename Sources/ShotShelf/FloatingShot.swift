@@ -9,12 +9,17 @@ import VisionKit
 final class FloatingShot: NSObject, NSWindowDelegate {
     let window: FloatingPanel
     let model = FloatModel()
+    /// The shot it shows. The store updates it when the file is renamed.
+    var shot: Shot
+    /// The image's own file, kept so Copy still works once the original has been moved or trashed.
+    private let saved: Data
     private let onClose: (FloatingShot) -> Void
     /// The frame when a pinch began, which the pinch scales.
     private var pinchStart: NSRect?
 
-    init?(shot: Shot, cascade: Int, onCopy: @escaping () -> Void, onClose: @escaping (FloatingShot) -> Void) {
-        guard let source = CGImageSourceCreateWithURL(shot.url as CFURL, nil),
+    init?(shot: Shot, cascade: Int, onCopy: @escaping (Shot, Data) -> Bool, onClose: @escaping (FloatingShot) -> Void) {
+        guard let saved = try? Data(contentsOf: shot.url),
+              let source = CGImageSourceCreateWithData(saved as CFData, nil),
               let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
               let pixelsWide = props[kCGImagePropertyPixelWidth] as? CGFloat,
               let pixelsHigh = props[kCGImagePropertyPixelHeight] as? CGFloat,
@@ -25,6 +30,8 @@ final class FloatingShot: NSObject, NSWindowDelegate {
         let fit = min(1, 520 / (pixelsWide / scale), 400 / (pixelsHigh / scale))
         let size = NSSize(width: (pixelsWide / scale * fit).rounded() + 12, height: (pixelsHigh / scale * fit).rounded() + 12)
 
+        self.shot = shot
+        self.saved = saved
         self.onClose = onClose
         let hosting = NSHostingView(rootView: FloatingShotView(image: image, model: model))
         window = FloatingPanel(contentView: StatusController.glassSurface(hosting, cornerRadius: 18), size: size)
@@ -37,12 +44,13 @@ final class FloatingShot: NSObject, NSWindowDelegate {
             window.setFrameOrigin(NSPoint(x: visible.midX - size.width / 2 + step, y: visible.midY - size.height / 2 + 60 - step))
         }
 
-        model.copy = { [weak model] in
-            onCopy()
-            model?.copied = true
-            Task {
+        model.copy = { [weak self] in
+            // The tick only shows if it really is on the clipboard.
+            guard let self, onCopy(self.shot, self.saved) else { return }
+            model.copied = true
+            Task { [model] in
                 try? await Task.sleep(for: .seconds(1.2))
-                model?.copied = false
+                model.copied = false
             }
         }
         model.toggleSeeThrough = { [weak self] in
@@ -50,7 +58,10 @@ final class FloatingShot: NSObject, NSWindowDelegate {
             model.seeThrough.toggle()
             window.alphaValue = model.seeThrough ? 0.5 : 1
         }
-        model.open = { NSWorkspace.shared.open(shot.url) }
+        model.open = { [weak self] in
+            guard let self else { return }
+            NSWorkspace.shared.open(self.shot.url)
+        }
         model.close = { [weak self] in self?.window.close() }
         model.pinch = { [weak self] in self?.pinch($0) }
         window.onKey = { [weak self] event in self?.handleKey(event) ?? false }
@@ -127,6 +138,13 @@ private struct FloatingShotView: View {
             .overlay(alignment: .topTrailing) { if model.hovered { controls } }
             .onHover { inside in withAnimation(.spring(duration: 0.28, bounce: 0.25)) { model.hovered = inside } }
             .help("Drag to move · pinch or drag an edge to resize · double-click to open · Esc closes")
+            // The controls only show under the pointer, so VoiceOver gets them as actions.
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel("Floating screenshot")
+            .accessibilityAction(named: "Copy image") { model.copy() }
+            .accessibilityAction(named: model.seeThrough ? "Make solid" : "See through") { model.toggleSeeThrough() }
+            .accessibilityAction(named: "Open") { model.open() }
+            .accessibilityAction(named: "Close") { model.close() }
     }
 
     private var controls: some View {
@@ -157,7 +175,7 @@ private struct FloatingShotView: View {
                 .frame(width: 20, height: 18).contentShape(Rectangle())
         }
         .buttonStyle(.borderless)
-        .help(help)
+        .named(help)
     }
 }
 

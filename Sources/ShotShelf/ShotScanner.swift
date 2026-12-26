@@ -49,6 +49,14 @@ enum ShotScanner {
         getxattr(url.path, "com.apple.metadata:kMDItemIsScreenCapture", nil, 0, 0, 0) > 0
     }
 
+    /// Which file this is, whatever it's called: it stays the same when the file is renamed. The
+    /// creation time guards against disks that give a deleted file's number to a new one.
+    static func fileID(_ url: URL) -> String? {
+        var info = stat()
+        guard lstat(url.path, &info) == 0 else { return nil }
+        return "\(info.st_ino)-\(info.st_birthtimespec.tv_sec).\(info.st_birthtimespec.tv_nsec)"
+    }
+
     /// A downscaled copy for the grid; decoding full Retina screenshots would be slow and memory-hungry.
     static func thumbnail(_ url: URL, maxPixels: Int = 900) -> NSImage? {
         if UTType(filenameExtension: url.pathExtension)?.conforms(to: .movie) == true {

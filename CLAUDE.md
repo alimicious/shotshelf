@@ -16,7 +16,8 @@ first for what it does. This file covers how to work on it.
   scan, OCR, QR codes, links, smart names), `ShotTools.swift` (private-info detection, duplicate
   fingerprints, combining, subject lifting, gradient backgrounds), `Recording.swift` (screen
   recordings: frames, GIF and trimmed exports, the recording editor), `CapturePopup.swift` (the
-  after-capture pop-up and the toast capsule), `Orb.swift` (the animated gradient orb, the app's
+  after-capture pop-up and the toast capsule), `EditorWindow.swift` (the markup and recording editors'
+  windows, which ask before losing marks), `RegressionTests.swift` (`--selftest-fixes`), `Orb.swift` (the animated gradient orb, the app's
   mark), `ShelfIcon.swift` (menu bar icon and its new-shot animation), `AppIcon.swift`,
   `CacheVault.swift` (seals the text/QR/fingerprint cache with a Keychain key).
 
@@ -44,6 +45,11 @@ first for what it does. This file covers how to work on it.
     apart from the installed app's, and `--folder` keeps the text index beside the samples (plain
     JSON). Without `--folder`, debug builds keep the text index in memory only: the real one is
     sealed with a Keychain key that only the certificate-signed app can read without a prompt.
+  - `--selftest-fixes --folder <dir>`: one check per bug fixed so far (undo, auto-tidy, unsaved markup,
+    failed copies and renames, floating shots, Finder renames, the badge, the timer, VoiceOver names). It
+    makes and removes its own files, uses its own clipboard, and exits 1 on a failure. Add a check there
+    with each bug fix, and run it before every commit. The self-tests share the screen and the debug
+    settings, so run them one at a time.
 - Glass windows: borderless `ShelfPanel`s with `NSGlassEffectView`s inside
   `NSGlassEffectContainerView`s, no window shadow, `ignoresMouseEvents = false` and a 1% backing so
   clicks don't fall through on macOS 26.

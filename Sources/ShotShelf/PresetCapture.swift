@@ -107,6 +107,7 @@ struct CaptureBarView: View {
                     .contentShape(Rectangle())
             }
             .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
+            .accessibilityLabel(store.captureTimer ? "Capture options, 3-second timer on" : "Capture options")
             .help("Capture a window, capture the same area again, or have captures wait 3 seconds")
             if store.presets.isEmpty {
                 Button { store.newPreset() } label: {
@@ -164,6 +165,7 @@ private struct PresetChip: View {
         .onHover { inside in
             if inside { store.hoveredPreset = preset.id } else if isHovered { store.hoveredPreset = nil }
         }
+        .accessibilityLabel("Capture \(preset.label)")
         .help("Capture a \(preset.width) × \(preset.height) area. Right-click to edit.")
         .contextMenu {
             Button("Edit…") { store.editPreset(preset) }
@@ -184,7 +186,7 @@ struct AddSizeButton: View {
                 .contentShape(Circle())
         }
         .buttonStyle(.plain)
-        .help("Add a capture size")
+        .named("Add a capture size")
     }
 }
 

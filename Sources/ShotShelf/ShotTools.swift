@@ -29,14 +29,14 @@ enum ShotTools {
 
     /// Where private details sit in a shot, as fractions of the image (origin top-left): email
     /// addresses, phone numbers, card numbers, IBANs, API keys and tokens, and whatever follows
-    /// "password:" and the like. Best effort, since it goes by the text Vision reads.
-    static func privateAreas(_ url: URL) -> [CGRect] {
-        guard let image = cgImage(url) else { return [] }
+    /// "password:" and the like. Best effort, since it goes by the text Vision reads. Nil if it
+    /// couldn't be read at all, which mustn't pass for "nothing private here".
+    static func privateAreas(_ image: CGImage) -> [CGRect]? {
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate
         // Correction "fixes" keys and codes into words, which would hide them from the patterns.
         request.usesLanguageCorrection = false
-        try? VNImageRequestHandler(cgImage: image).perform([request])
+        guard (try? VNImageRequestHandler(cgImage: image).perform([request])) != nil else { return nil }
         var areas: [CGRect] = []
         for observation in request.results ?? [] {
             guard let candidate = observation.topCandidates(1).first else { continue }

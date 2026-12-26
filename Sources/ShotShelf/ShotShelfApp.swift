@@ -29,6 +29,10 @@ enum Prefs {
     static let floatNewestShortcut = "floatNewestShortcut"
     static let capturePopup = "capturePopup"  // Bool, show the pop-up after each capture
     static let captureTimer = "captureTimer"  // Bool, captures wait three seconds
+    static let spared = "spared"              // [String] file paths auto-tidy leaves alone, since you put them back
+    static let ownCopies = "ownCopies"        // [String] file paths of copies ShotShelf saved itself
+    static let fileIDs = "fileIDs"            // [String: String] file path to file ID, to follow renames in Finder
+    static let foundUpdate = "foundUpdate"    // String, the newer version last found, to look up again after a relaunch
 }
 
 @main
@@ -55,6 +59,7 @@ struct ShotShelfApp: App {
         // [--extras] [--welcome] [--select] [--undo-toast]` saves the panel, `--render-markup <in.png> <out.png>`
         // draws one of each mark on a shot, `--selftest` opens the panel and Quick Look on screen and reports
         // what happened, and `--selftest-actions` tries trash and undo, selection, links, floating and markup.
+        // `--selftest-fixes` checks that bugs fixed before are still fixed.
         // `--folder <dir>` points any of them at sample shots instead of your screenshot folder.
         if let i = args.firstIndex(of: "--folder"), i + 1 < args.count {
             ShotScanner.testFolder = URL(fileURLWithPath: args[i + 1], isDirectory: true)
@@ -80,7 +85,7 @@ struct ShotShelfApp: App {
         if let i = args.firstIndex(of: "--private"), i + 1 < args.count {
             // What Redact Private Info would hide in a shot.
             let start = Date()
-            let areas = ShotTools.privateAreas(URL(fileURLWithPath: args[i + 1]))
+            let areas = ShotTools.cgImage(URL(fileURLWithPath: args[i + 1])).flatMap(ShotTools.privateAreas) ?? []
             print("\(areas.count) private details in \(String(format: "%.1f", Date().timeIntervalSince(start)))s")
             for area in areas { print("  x \(String(format: "%.2f", area.minX)) y \(String(format: "%.2f", area.minY)) w \(String(format: "%.2f", area.width))") }
             exit(0)
@@ -117,6 +122,7 @@ struct ShotShelfApp: App {
         }
         if args.contains("--selftest") { Self.selfTest() }
         if args.contains("--selftest-actions") { Self.selfTestActions() }
+        if args.contains("--selftest-fixes") { Self.selfTestFixes() }
         #endif
 
         // Release flags (see release.sh): `--generate-update-key` prints a new private key then its
@@ -185,7 +191,7 @@ struct ShotShelfApp: App {
         if args.contains("--extras") { store.addPreviewExtras() }
         if args.contains("--welcome") { store.showPreviewWelcome() }
         if args.contains("--select") { store.selectAll(Array(store.visible.prefix(3))) }
-        if args.contains("--undo-toast") { store.showToast("Moved 3 to the Trash", symbol: "trash", undo: true) }
+        if args.contains("--undo-toast") { store.showToast("Moved 3 to the Trash", symbol: "trash", undo: UUID()) }
         let renderer = ImageRenderer(content: ShelfView(store: store)
             .background(Color(nsColor: .windowBackgroundColor)))
         renderer.scale = 2
@@ -357,6 +363,19 @@ struct ShotShelfApp: App {
         }
     }
 
+    /// Checks that each bug fixed so far stays fixed, on files it makes in `--folder` (see RegressionTests).
+    private static func selfTestFixes() {
+        guard ShotScanner.testFolder != nil else {
+            print("--selftest-fixes needs --folder <dir of sample shots>")
+            exit(1)
+        }
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(1.5))
+            guard let controller = AppDelegate.shared?.statusController else { exit(1) }
+            await RegressionTests.run(controller)
+        }
+    }
+
     /// Runs the shelf's actions on the sample shots in `--folder` (never your real screenshots) and
     /// prints what happened: links and QR codes found, selecting, pinning, trash and undo, a floating
     /// shot and the markup editor. Moves samples to the Trash and back along the way.
@@ -416,7 +435,7 @@ struct ShotShelfApp: App {
             store.togglePin(victim)
             store.trash([victim])
             await pause(1)
-            print("trashed one: file there \(exists(victim)), on shelf \(store.shots.contains(victim)), toast “\(store.toast?.text ?? "-")” undo \(store.toast?.undo ?? false)")
+            print("trashed one: file there \(exists(victim)), on shelf \(store.shots.contains(victim)), toast “\(store.toast?.text ?? "-")” undo \(store.toast?.undo != nil)")
             snapshot(store.panelWindow, "trashed")
             store.undoTrash()
             await pause(1)

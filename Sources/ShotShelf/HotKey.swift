@@ -155,6 +155,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, QLPreviewPanelDataSour
         statusController = StatusController(store: ShelfStore())
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        EditorWindow.confirmQuit(losing: statusController?.store.unsavedEditors ?? []) ? .terminateNow : .terminateCancel
+    }
+
     @MainActor static func toggleQuickLook(_ urls: [URL], at index: Int, follow: ((URL) -> Void)? = nil) {
         guard let panel = QLPreviewPanel.shared(), let delegate = shared else { return }
         if panel.isVisible {

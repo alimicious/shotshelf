@@ -32,6 +32,7 @@ enum MarkTool: String, CaseIterable, Identifiable {
 
 /// The colours to mark up with, in fixed sRGB so the saved image matches the editor.
 enum MarkColor {
+    static let names = ["Terracotta", "Red", "Yellow", "Blue", "White"]
     static let all: [NSColor] = [
         ShelfIcon.terracotta,
         NSColor(srgbRed: 0.96, green: 0.26, blue: 0.21, alpha: 1),  // red
@@ -84,7 +85,8 @@ struct Mark: Identifiable {
 /// they cover. Everything is drawn into a copy; the original shot is never changed.
 @MainActor
 final class MarkupModel: ObservableObject {
-    let shot: Shot
+    /// The shot being marked up. The store updates it when the file is renamed.
+    var shot: Shot
     let image: CGImage
     @Published var marks: [Mark] = []
     /// The mark being dragged out right now.
@@ -118,6 +120,11 @@ final class MarkupModel: ObservableObject {
         return (CGFloat(image.width) + p * 2) / (CGFloat(image.height) + p * 2)
     }
     var hasChanges: Bool { !marks.isEmpty || backdrop != nil }
+    /// Something worth asking about before it's thrown away. An empty text field isn't. Saving and
+    /// copying both close the editor, so while it's open its marks are always unsaved.
+    var hasUnsavedMarks: Bool {
+        backdrop != nil || marks.contains { $0.tool != .text || !$0.text.trimmingCharacters(in: .whitespaces).isEmpty }
+    }
     /// True when all there is are redactions, so a saved copy is called "(redacted)".
     var redactsOnly: Bool { backdrop == nil && marks.allSatisfy { $0.tool == .redact } }
     /// Line width and text size in the image's own pixels, in step with its size so marks look the
@@ -178,10 +185,14 @@ final class MarkupModel: ObservableObject {
         findingPrivate = true
         // Stays up until it's done: the first search after a restart can take a while.
         notice = "Looking for private details…"
-        let url = shot.url
+        let image = image
         Task {
-            let areas = await Task.detached(operation: { ShotTools.privateAreas(url) }).value
+            let found = await Task.detached(operation: { ShotTools.privateAreas(image) }).value
             findingPrivate = false
+            guard let areas = found else {
+                show("Couldn't read this shot. Check it yourself before sharing.")
+                return
+            }
             let covered = marks.filter { $0.tool == .redact }.map(\.rect)
             let new = areas.filter { area in !covered.contains { $0.contains(area) } }
             marks += new.map { Mark(tool: .redact, start: $0.origin, end: CGPoint(x: $0.maxX, y: $0.maxY), color: 0) }
@@ -415,6 +426,8 @@ struct MarkupView: View {
                             .overlay(Circle().strokeBorder(model.color == i ? Color.primary.opacity(0.75) : .clear, lineWidth: 1.5))
                     }
                     .buttonStyle(.plain)
+                    .named(MarkColor.names[i])
+                    .accessibilityAddTraits(model.color == i ? .isSelected : [])
                 }
             }
             // Redactions are always solid black, so colour doesn't apply.
@@ -426,6 +439,7 @@ struct MarkupView: View {
                         Image(systemName: "wand.and.sparkles").font(.system(size: 12, weight: .medium)).frame(width: 16, height: 16)
                     }
                     .buttonStyle(.glass).buttonBorderShape(.circle).disabled(model.findingPrivate)
+                    .accessibilityLabel("Redact Private Info")
                     .help("Redact Private Info: blacks out email addresses, phone and card numbers, keys, tokens and passwords")
                     Menu {
                         Button { model.backdrop = nil } label: { checked("No Background", model.backdrop == nil) }
@@ -437,6 +451,7 @@ struct MarkupView: View {
                         Image(systemName: "photo.artframe").font(.system(size: 12, weight: .medium)).frame(width: 16, height: 16)
                     }
                     .menuStyle(.button).buttonStyle(.glass).buttonBorderShape(.circle).menuIndicator(.hidden).fixedSize()
+                    .accessibilityLabel("Background")
                     .help("Background: frame the shot on a gradient, for sharing")
                 }
             }
@@ -474,10 +489,11 @@ struct MarkupView: View {
         }
         if model.tool == tool {
             Button(action: pick) { label }
-                .buttonStyle(.glassProminent).tint(terracotta).buttonBorderShape(.circle).help(tool.name)
+                .buttonStyle(.glassProminent).tint(terracotta).buttonBorderShape(.circle).named(tool.name)
+                .accessibilityAddTraits(.isSelected)
         } else {
             Button(action: pick) { label }
-                .buttonStyle(.glass).buttonBorderShape(.circle).help(tool.name)
+                .buttonStyle(.glass).buttonBorderShape(.circle).named(tool.name)
         }
     }
 }

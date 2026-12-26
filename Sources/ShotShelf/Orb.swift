@@ -106,5 +106,6 @@ struct OrbMark: View {
                     }
                     .compositingGroup()
             }
+            .accessibilityHidden(true)
     }
 }

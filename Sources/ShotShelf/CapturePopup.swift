@@ -52,6 +52,14 @@ struct CapturePopupView: View {
         }
         .onDrag { NSItemProvider(contentsOf: shot.url) ?? NSItemProvider() }
         .help("Drag into any app, or click to open the shelf")
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("New \(shot.isVideo ? "recording" : "screenshot"), \(shot.url.deletingPathExtension().lastPathComponent)")
+        .accessibilityHint("Opens the shelf")
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction {
+            store.dismissPopup()
+            store.togglePanel?()
+        }
     }
 
     private func actions(_ shot: Shot) -> some View {
@@ -81,7 +89,7 @@ private struct PopupButton: View {
             Image(systemName: systemName).font(.system(size: 13, weight: .medium)).frame(width: 18, height: 18)
         }
         .buttonStyle(.glass).buttonBorderShape(.circle)
-        .help(help)
+        .named(help)
     }
 }
 
@@ -95,15 +103,15 @@ struct ToastCapsule: View {
     var body: some View {
         HStack(spacing: 10) {
             Label(toast.text, systemImage: toast.symbol).lineLimit(1)
-            if toast.undo {
-                Button("Undo") { store.undoTrash() }
+            if let trashed = toast.undo {
+                Button("Undo") { store.undoTrash(trashed) }
                     .buttonStyle(.borderless).foregroundStyle(terracotta)
                     .help("Put it back (⌘Z)")
             }
         }
         .font(.caption.weight(.semibold))
         .padding(.horizontal, 12).padding(.vertical, 6)
-        .modifier(CapsuleGlass(on: glass, interactive: toast.undo))
+        .modifier(CapsuleGlass(on: glass, interactive: toast.undo != nil))
         .transition(.move(edge: .top).combined(with: .opacity))
     }
 }

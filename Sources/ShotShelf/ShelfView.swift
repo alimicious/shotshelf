@@ -114,6 +114,7 @@ struct ShelfView: View {
                 .fill(.quinary.opacity(0.6))
                 .overlay { Image(systemName: "photo").font(.system(size: index == 0 ? 28 : 16)).foregroundStyle(.quaternary) }
                 .frame(width: size.width, height: size.height)
+                .accessibilityHidden(true)
         }
     }
 
@@ -217,7 +218,7 @@ struct ShelfView: View {
                 }
                 .menuStyle(.button).buttonStyle(.glass).buttonBorderShape(.circle).controlSize(.small)
                 .menuIndicator(.hidden).fixedSize()
-                .help("More")
+                .named("More")
                 FooterButton(systemName: "trash", help: "Move to the Trash (⌫)") { store.trash(group) }
                 FooterButton(systemName: "xmark", help: "Deselect (Esc)") { store.selection = [] }
             }
@@ -398,6 +399,7 @@ private struct ShotCell: View {
         }
         .onDrop(of: [.item], delegate: RearrangeDrop(target: shot, store: store))
         .contextMenu { ShotMenu(shot: shot, store: store) }
+        .modifier(ShotAccessibility(shot: shot, store: store))
         .help("\(shot.date.formatted(date: .abbreviated, time: .shortened)) · \(shot.url.lastPathComponent)")
     }
 
@@ -417,7 +419,7 @@ private struct ShotCell: View {
                     .glassEffect(.regular.tint(terracotta), in: .circle)
             }
             if shot.isVideo { RecordingBadge(duration: store.durations[shot.url]) }
-            if shot.date > store.freshSince {
+            if store.isFresh(shot) {
                 Circle().fill(terracotta).frame(width: 8, height: 8)
                     .overlay(Circle().strokeBorder(.white.opacity(0.9), lineWidth: 1.2))
                     .shadow(color: terracotta.opacity(0.8), radius: 4)
@@ -458,6 +460,56 @@ private struct ShotCell: View {
         }
         .padding(.bottom, isHero ? 10 : 6)
         .transition(.scale(scale: 0.8, anchor: .bottom).combined(with: .opacity))
+    }
+}
+
+extension View {
+    /// A tooltip that also names an icon-only button for VoiceOver, without the "(⌘C)" key hint.
+    func named(_ help: String) -> some View {
+        self.help(help).accessibilityLabel(help.components(separatedBy: " (").first ?? help)
+    }
+}
+
+/// What VoiceOver says for a shot's tile, and what it can do with it. A tile's buttons only show
+/// under the pointer, so they're offered as actions instead (Control-Option-Command-Space).
+struct ShotAccessibility: ViewModifier {
+    let shot: Shot
+    @ObservedObject var store: ShelfStore
+    /// Set for a search result, so Quick Look steps through the results.
+    var results: [Shot]? = nil
+
+    func body(content: Content) -> some View {
+        content
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(shot.url.deletingPathExtension().lastPathComponent)
+            .accessibilityValue(details)
+            .accessibilityAddTraits(store.selection.contains(shot.url) ? [.isButton, .isSelected] : .isButton)
+            .accessibilityHint("Opens a preview")
+            .accessibilityAction { preview() }
+            .accessibilityActions {
+                Button("Copy") { store.copy(shot) }
+                if !shot.isVideo { Button("Copy text") { store.copyText(shot) } }
+                ForEach(store.links(for: shot)) { link in Button(link.title) { store.use(link) } }
+                Button(shot.isVideo ? "Trim or make a GIF" : "Mark up") { store.markup(shot) }
+                if !shot.isVideo { Button("Float on screen") { store.float(shot) } }
+                Button(store.isPinned(shot) ? "Unpin" : "Pin") { store.togglePin(shot) }
+                Button("Move to the Trash") { store.trash(shot) }
+            }
+    }
+
+    private var details: String {
+        var parts = [shot.isVideo ? "recording" : "screenshot", shot.date.formatted(.relative(presentation: .named))]
+        if store.isFresh(shot) { parts.append("new") }
+        if store.isPinned(shot) { parts.append("pinned") }
+        return parts.joined(separator: ", ")
+    }
+
+    private func preview() {
+        if let results {
+            store.quickLook(shot, among: results, follow: { store.searchSelection = $0 })
+        } else {
+            store.quickLook(shot)
+        }
     }
 }
 
@@ -601,6 +653,9 @@ private struct FolderChip: View {
             .scaleEffect(isTarget ? 1.08 : 1)
             .animation(hoverSpring, value: isTarget)
             .onTapGesture { NSWorkspace.shared.open(folder) }
+            .accessibilityAddTraits(.isButton)
+            .accessibilityHint("Opens the folder in Finder")
+            .accessibilityAction { NSWorkspace.shared.open(folder) }
             .onDrop(of: [.item], delegate: FolderDrop(folder: folder, store: store))
             .contextMenu {
                 Button("Open in Finder") { NSWorkspace.shared.open(folder) }
@@ -750,12 +805,13 @@ private struct ShortcutRow: View {
                 Text(isRecording ? "Press keys…" : shortcut?.display ?? "Record Shortcut")
                     .frame(minWidth: 64)
             }
+            .accessibilityLabel("\(slot.title): \(isRecording ? "press keys" : shortcut?.display ?? "no shortcut")")
             .buttonStyle(.glass).controlSize(.small)
             .tint(isRecording ? terracotta : nil)
             if shortcut != nil, !isRecording {
                 Button { store.setShortcut(nil, for: slot) } label: { Image(systemName: "xmark.circle.fill") }
                     .buttonStyle(.borderless).foregroundStyle(.secondary)
-                    .help("Remove this shortcut")
+                    .named("Remove the \(slot.title) shortcut")
             }
         }
     }
@@ -849,7 +905,7 @@ private struct FooterButton: View {
             Image(systemName: systemName).font(.system(size: 11, weight: .medium)).frame(width: 14, height: 14)
         }
         .buttonStyle(.glass).buttonBorderShape(.circle).controlSize(.small)
-        .help(help)
+        .named(help)
     }
 }
 
@@ -921,7 +977,7 @@ private struct CellButton: View {
                 .frame(width: 20, height: 18).contentShape(Rectangle())
         }
         .buttonStyle(.borderless)
-        .help(help)
+        .named(help)
     }
 }
 
@@ -938,6 +994,6 @@ private struct GlassIconButton: View {
         }
         .buttonStyle(.glass)
         .buttonBorderShape(.circle)
-        .help(help)
+        .named(help)
     }
 }

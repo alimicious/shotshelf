@@ -70,6 +70,10 @@ final class StatusController: NSObject {
         item.button?.action = #selector(statusItemClicked)
         item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
         item.button?.imagePosition = .imageLeading
+        // Never drawn on these windows, but it's how VoiceOver tells them apart.
+        for (window, title) in [(panel, "ShotShelf"), (searchPanel, "All screenshots"), (bar, "Capture bar"), (popupPanel, "New screenshot")] {
+            window.setAccessibilityTitle(title)
+        }
         store.panelWindow = panel
         store.searchWindow = searchPanel
         store.togglePanel = { [weak self] in self?.toggle() }
@@ -244,6 +248,7 @@ final class StatusController: NSObject {
     private func updateButton(frame: ShelfIcon.Frame, count: Int) {
         item.button?.image = ShelfIcon.image(frame: frame)
         item.button?.title = count > 0 ? "\(count)" : ""
+        item.button?.setAccessibilityLabel(count > 0 ? "ShotShelf, \(count) new" : "ShotShelf")
     }
 
     /// A panel's rounded glass, inside a glass container like the capture bar's pieces. Glass renders
