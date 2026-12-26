@@ -114,6 +114,33 @@ enum RegressionTests {
         controller.close()
     }
 
+    /// The shelf hangs clear of the menu bar and the capture bar sits 10 pt under it, at every size,
+    /// however tall the display's menu bar is.
+    private static func checkSpacing(_ controller: StatusController) async {
+        let store = controller.store
+        let size = store.panelSize
+        for option in PanelSize.allCases {
+            store.panelSize = option
+            await pause(0.2)
+            controller.toggle()
+            await pause(0.5)
+            let layout = controller.layout
+            check("the capture bar sits 10 pt under the \(option.rawValue.lowercased()) shelf", layout.barGap == 10, "\(layout.barGap) pt")
+            check("which hangs 6 pt under the menu bar", layout.menuBarGap == 6, "\(layout.menuBarGap) pt")
+            controller.close()
+        }
+        // Switching size in Settings moves both while they're open.
+        store.panelSize = .small
+        await pause(0.2)
+        controller.toggle()
+        await pause(0.4)
+        store.panelSize = .large
+        await pause(1)
+        check("and they stay apart when the size changes while open", controller.layout == (6, 10), "\(controller.layout)")
+        controller.close()
+        store.panelSize = size
+    }
+
     static func run(_ controller: StatusController) async {
         setvbuf(stdout, nil, _IONBF, 0)  // so a run that gets stuck still shows how far it came
         let store = controller.store
@@ -126,6 +153,10 @@ enum RegressionTests {
         controller.close()
         if CommandLine.arguments.contains("--names") {
             await checkNames(controller)
+            exit(failures == 0 ? 0 : 1)
+        }
+        if CommandLine.arguments.contains("--spacing") {
+            await checkSpacing(controller)
             exit(failures == 0 ? 0 : 1)
         }
 
@@ -215,6 +246,11 @@ enum RegressionTests {
         check("the same for several", store.toast?.text == "Couldn't copy those shots")
         store.copy([a, missing])
         check("and it counts the ones it could copy", store.toast?.text == "Copied 1 of 2 images")
+        // The first text read in a new build can take half a minute while macOS readies its model, so
+        // get that over with before waiting on a message that only shows for a moment.
+        let reading = Date()
+        _ = await Task.detached { ShotText.recognize(a.url) }.value
+        print("     first text read took \(String(format: "%.1f", Date().timeIntervalSince(reading))) s")
         let modes = try? FileManager.default.attributesOfItem(atPath: folder.path)[.posixPermissions]
         try? FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: folder.path)
         store.smartRename(a)
@@ -306,6 +342,8 @@ enum RegressionTests {
         check("but not once it's installed", !store.shouldFindUpdateAgain)
 
         await checkNames(controller)
+
+        await checkSpacing(controller)
 
         // Clean up: the files made here, and the debug build's settings.
         for url in made { try? FileManager.default.removeItem(at: url) }

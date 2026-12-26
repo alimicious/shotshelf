@@ -46,7 +46,8 @@ first for what it does. This file covers how to work on it.
     JSON). Without `--folder`, debug builds keep the text index in memory only: the real one is
     sealed with a Keychain key that only the certificate-signed app can read without a prompt.
   - `--selftest-fixes --folder <dir>`: one check per bug fixed so far (undo, auto-tidy, unsaved markup,
-    failed copies and renames, floating shots, Finder renames, the badge, the timer, VoiceOver names). It
+    failed copies and renames, floating shots, Finder renames, the badge, the timer, VoiceOver names, the
+    spacing between the menu bar, shelf and capture bar). It
     makes and removes its own files, uses its own clipboard, and exits 1 on a failure. Add a check there
     with each bug fix, and run it before every commit. The self-tests share the screen and the debug
     settings, so run them one at a time.

@@ -160,14 +160,17 @@ final class StatusController: NSObject {
         if panel.isVisible { panel.makeKey() }
     }
 
-    /// Where something hangs under the menu bar icon: centred on it, kept on screen.
+    /// Where something hangs under the menu bar icon: centred on it, kept on screen, and 6 pt clear of
+    /// the menu bar. That can reach well below the icon (54 pt on some displays), and macOS pushes down
+    /// any window that overlaps it, which would leave the capture bar behind, touching the shelf.
     private func underIcon(_ size: NSSize) -> NSRect? {
         guard let button = item.button, let buttonWindow = button.window,
               let screen = buttonWindow.screen ?? NSScreen.main else { return nil }
         let anchor = buttonWindow.convertToScreen(button.convert(button.bounds, to: nil))
         let visible = screen.visibleFrame
         let x = min(max(anchor.midX - size.width / 2, visible.minX + 8), visible.maxX - size.width - 8)
-        return NSRect(x: x, y: anchor.minY - 6 - size.height, width: size.width, height: size.height)
+        let top = min(anchor.minY, visible.maxY) - 6
+        return NSRect(x: x, y: top - size.height, width: size.width, height: size.height)
     }
 
     /// Slides the pop-up down from the icon, or just fades it in with Reduce Motion.
@@ -279,6 +282,11 @@ final class StatusController: NSObject {
     var popupVisible: Bool { popupPanel.isVisible }
     var popupWindow: NSWindow { popupPanel }
     var noticeVisible: Bool { noticePanel?.isVisible == true }
+    /// For `--selftest-fixes`: the space under the menu bar and between the shelf and the capture bar,
+    /// as they really ended up on screen.
+    var layout: (menuBarGap: CGFloat, barGap: CGFloat) {
+        ((panel.screen?.visibleFrame.maxY ?? 0) - panel.frame.maxY, panel.frame.minY - bar.frame.maxY)
+    }
 
     /// For `--selftest`: whether the shelf's glass fills its window.
     var panelSummary: String {
@@ -339,15 +347,9 @@ final class StatusController: NSObject {
 
     /// Sizes the panel to its content and hangs it just below the icon like a menu, nudged to stay on screen.
     private func place() {
-        guard let button = item.button, let buttonWindow = button.window,
-              let screen = buttonWindow.screen ?? NSScreen.main else { return }
-        let size = hosting.fittingSize
-        let anchor = buttonWindow.convertToScreen(button.convert(button.bounds, to: nil))
-        let visible = screen.visibleFrame
-        let x = min(max(anchor.midX - size.width / 2, visible.minX + 8), visible.maxX - size.width - 8)
-        panel.setFrame(NSRect(x: x, y: anchor.minY - 6 - size.height, width: size.width, height: size.height),
-                       display: true, animate: panel.isVisible)
-        bar.setFrame(NSRect(x: x, y: panel.frame.minY - Self.barGap - Self.barHeight, width: size.width, height: Self.barHeight),
+        guard let frame = underIcon(hosting.fittingSize) else { return }
+        panel.setFrame(frame, display: true, animate: panel.isVisible)
+        bar.setFrame(NSRect(x: frame.minX, y: frame.minY - Self.barGap - Self.barHeight, width: frame.width, height: Self.barHeight),
                      display: true)
         layoutBar()
     }
